@@ -116,7 +116,29 @@ const fakeFetch = async (url, init) => {
   }
   return { status: 200, json: async () => ({ ok: true, value: { text: "改写结果" } }) };
 };
-const h = (type, props, ...kids) => ({ type, props: props || {}, kids });
+// 假 h 顺便把 ref 填上（真实 React 在 commit 阶段做的事），否则「开面板聚焦文本框」
+// 「写回后回焦按钮」「Tab 环」这些只有节点句柄才能验的行为一条都测不了。
+// 只填「还是 null 的」：wrapRef 已被假 useRef 提前塞了布局节点，不能覆盖成渲染树节点。
+// __inWrap：我们自己渲染出来的节点都在这块 .po-wrap 里面，Esc 的「有没有我们一份」靠它判定。
+let ACTIVE_DOC = null; // 哪个 document 收 focus()（focus 要能改到 activeElement）
+const FOCUSABLE_TYPES = new Set(["button", "select", "textarea", "input"]);
+const descendants = (n) => (n && Array.isArray(n.kids)
+  ? n.kids.flatMap((k) => (k && typeof k === "object" ? [k, ...descendants(k)] : []))
+  : []);
+const h = (type, props, ...kids) => {
+  const node = { type, props: props || {}, kids, __inWrap: true };
+  // 真机是 querySelectorAll，这里按键数走一遍树（选择器只覆盖面板里那几个原生控件）。
+  node.querySelectorAll = () => descendants(node)
+    .filter((k) => FOCUSABLE_TYPES.has(k.type) && k.props?.disabled !== true);
+  node.focus = () => {
+    node.__focused = (node.__focused ?? 0) + 1;
+    if (ACTIVE_DOC) ACTIVE_DOC.activeElement = node;
+  };
+  const ref = node.props.ref;
+  // 根节点例外：wrapRef 要的是布局假节点（offsetWidth/querySelector），别被渲染树节点盖掉。
+  if (ref && typeof ref === "object" && node.props.className !== "po-wrap") ref.current = node;
+  return node;
+};
 // 假 DOM 节点：面板位移要量 offsetWidth / getBoundingClientRect，宿主组件要用
 // addEventListener。面板几何默认给一套「桌面：图标在视口右侧够宽处」的值，
 // 需要别的布局就用 LAYOUT 覆盖。
@@ -128,6 +150,8 @@ const mkStyle = () => {
 // 面板和 wrap 都是单例：clampPanel 写入 --po-shift，断言要读回同一个对象。
 let panelNode = { style: mkStyle(), get offsetWidth() { return LAYOUT.panelWidth; }, getBoundingClientRect: () => ({ left: 0, right: LAYOUT.panelWidth }) };
 const wrapNode = { style: mkStyle(), querySelector: (sel) => (sel === ".po-panel" ? panelNode : null),
+  // Esc 的归属判定用：真机是 DOM 祖先关系，这里是「这个节点是我们渲染的那棵树里的」。
+  contains: (el) => !!(el && el.__inWrap === true),
   getBoundingClientRect: () => ({ left: LAYOUT.wrapRight - 33, right: LAYOUT.wrapRight, top: 840, bottom: 866, width: 33, height: 26 }) };
 const resetLayout = (next) => { LAYOUT = next; panelNode.style = mkStyle(); };
 
@@ -135,7 +159,7 @@ const resetLayout = (next) => { LAYOUT = next; panelNode.style = mkStyle(); };
 // （先前只重渲染一次就断言，面板永远读不到——假红。）
 // 假 React 的 state/ref 要跨渲染稳定：hook 调用顺序固定，所以用「每次渲染从 0 重新
 // 计数 + 全局槽位数组」来还原 React 语义。点击改的是 state，断言必须再渲染一次才看得见新树。
-const ui = { s: [], refs: [], cur: 0, refCur: 0, effectCur: 0, effects: [] };
+const ui = { s: [], refs: [], cur: 0, refCur: 0, effectCur: 0, effects: [], pending: [] };
 const fakeReact = {
   createElement: h,
   useState: (init) => {
@@ -143,18 +167,11 @@ const fakeReact = {
     if (!(i in ui.s)) ui.s[i] = init;
     return [ui.s[i], (v) => { ui.s[i] = typeof v === "function" ? v(ui.s[i]) : v; }];
   },
-  // useEffect 要按 React 的 deps 语义跑：deps 没变就完全不碰（否则每次重渲染都重复
-  // 注册事件监听，测试会数出 2 个）；变了则先跑上一次的清理再跑新的。
-  // 空实现 = 挂载副作用永不执行 → 「挂载时偷偷拉目录」这类变异永远绿。
+  // useEffect 先记账，等整棵树（含 ref）建完再跑 —— 和真 React 的 commit 阶段一致。
+  // 直接在这里跑会早于 h() 建节点：focus/ref 相关的行为一条都测不出来（假绿或假红都见过）。
+  // deps 语义照旧：没变就完全不碰（否则每次重渲染都重复注册监听，测试会数出 2 个）。
   useEffect: (fn, deps) => {
-    const i = ui.effectCur++;
-    const prev = ui.effects[i];
-    const same = prev !== undefined && Array.isArray(deps) && Array.isArray(prev.deps)
-      && deps.length === prev.deps.length && deps.every((d, k) => Object.is(d, prev.deps[k]));
-    if (same) return;
-    if (prev && typeof prev.cleanup === "function") prev.cleanup();
-    const cleanup = fn();
-    ui.effects[i] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+    ui.pending.push({ i: ui.effectCur++, fn, deps });
   },
   // ref 要拿到真实节点：React 在提交时把 DOM 填进 ref.current。组件树里第一个带 ref
   // 的元素就是 .po-wrap，这里直接给个假节点（含 querySelector/offsetWidth）。
@@ -213,13 +230,21 @@ function mountClient() {
     addEventListener(t, fn) { (win.listeners[t] ??= []).push(fn); },
     removeEventListener(t, fn) { win.listeners[t] = (win.listeners[t] || []).filter((f) => f !== fn); },
   };
+  // document 级监听也要能挂/能断言：生成中图标按钮 disabled、焦点掉到 body 时，
+  // wrap 上的 onKeyDown 收不到键，只有 document 那层兜得住 Esc。
+  const doc = {
+    baseURI: fakeDocument.baseURI,
+    listeners: {},
+    activeElement: null, // focus() 会写这里；Esc 的归属判定读它
+    addEventListener(t, fn) { (doc.listeners[t] ??= []).push(fn); },
+    removeEventListener(t, fn) { doc.listeners[t] = (doc.listeners[t] || []).filter((f) => f !== fn); },
+    createElement: () => (style.tag = { setAttribute() {}, remove() {}, textContent: "" }),
+    head: { appendChild() {} },
+  };
+  ACTIVE_DOC = doc;
   vm.runInNewContext(clientSrc, {
     window: win,
-    document: {
-      baseURI: fakeDocument.baseURI,
-      createElement: () => (style.tag = { setAttribute() {}, remove() {}, textContent: "" }),
-      head: { appendChild() {} },
-    },
+    document: doc,
     URL,
     Date: FakeDate,
     sessionStorage: sharedStorage,
@@ -251,7 +276,7 @@ function mountClient() {
   assert.ok(settings, "必须注册插件详情页的设置项（plugins.row.config）");
   assert.equal(settings.options.key, "dsh-prompt-optimizer#prompt-optimizer",
     "详情页设置以「包名#行 id」为键，键错了配置控件根本不会出现");
-  return { registered, settings, style, win };
+  return { registered, settings, style, win, doc };
 }
 const mount = mountClient();
 
@@ -270,16 +295,33 @@ const INPUT = {
 // render = 再渲染一次（state/ref 保留）；fresh = 开一个新场景（state 全清、请求记录全清）。
 // 第二个参数是 mountClient() 的返回值：传了就用那份挂载（另一个「页面」）的组件和样式。
 let mounted = mount;
+// 假 React 的 commit：按 hook 顺序跑这一轮登记下来的 effect（deps 没变就跳过）。
+const commitEffects = () => {
+  for (const p of ui.pending) {
+    const prev = ui.effects[p.i];
+    const same = prev !== undefined && Array.isArray(p.deps) && Array.isArray(prev.deps)
+      && p.deps.length === prev.deps.length && p.deps.every((d, k) => Object.is(d, prev.deps[k]));
+    if (same) continue;
+    if (prev && typeof prev.cleanup === "function") prev.cleanup();
+    const cleanup = p.fn();
+    ui.effects[p.i] = { deps: p.deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+  }
+};
 const render = (props = INPUT, m = mounted) => {
   ui.cur = 0;
   ui.refCur = 0;
   ui.effectCur = 0; // effect 槽按「本次渲染内的 hook 序号」索引，必须和 state/ref 一样每次归零
+  ui.pending = [];
   inRender = true;
+  let tree;
   try {
-    return m.registered.Comp(props);
+    tree = m.registered.Comp(props);
   } finally {
     inRender = false;
   }
+  // commit 阶段：树和 ref 都建好了才跑 effect，顺序与 hook 顺序一致。
+  commitEffects();
+  return tree;
 };
 // fresh = 一个新场景（新页面）：先卸载旧的（跑清理函数、state/ref 丢掉），
 // 再挂一次。useEffect 会在这次渲染里真实触发，所以「挂载时偷偷拉目录」
@@ -431,57 +473,194 @@ const getModelIcon = (props, m) => deepFind(render(props, m), (k) => k?.props?.c
   assert.equal(btnNode.props.disabled, false, "空闲时按钮不该被禁用");
 }
 
-// --- 「用这条」写回草稿：必须「替换整段」，不是追加 ---
+// --- 「用这条」写回草稿：整段替换，且「写没写进去」要有信号 ---
 // 曾经用 insertText(captureInsertion() 的 span)，而 captureInsertion 给的是光标位置
 // （塌缩 span）→ 结果被追加到原文后面（用户报「现在是直接填在原内容后」）。
-// 宿主 setDraft 的语义就是「替换整段草稿」，所以主路径必须是它。
+// 现在：span 覆盖整段 {start:0, end:生成时草稿长度}，且优先走宿主 insertText ——
+// 它自己校验 revision（span.draftRev !== rev → 返回 false），比我们猜可靠；
+// setDraft 只是老宿主的退路（没有返回值，只能回读确认）。
 {
-  let draftNow = "帮我写个爬虫";
-  const setDraft = (txt) => { draftNow = txt; };
-  const insertText = () => { throw new Error("有 setDraft 时不该走 insertText（它按 span 替换，会追加）"); };
-  const props = { useInput: useInputOf({ get draft() { return draftNow; }, draftRev: 3 }),
-    inputActions: { captureInsertion: () => ({ start: 6, end: 6, draftRev: 3 }), insertText, setDraft } };
-  let t = fresh(props);
-  await btn(t).onClick();
-  await flush();
-  t = render(props);
-  actBtn(t, "用这条").props.onClick();
-  assert.equal(draftNow, "改写结果", "「用这条」要把整段草稿换成改写结果");
-  assert.ok(!draftNow.includes("帮我写个爬虫"), "原草稿必须被替换掉，不能留在结果后面");
-  t = render(props);
-  assert.equal(panel(t), undefined, "写回后自动收起面板");
-}
-// 老宿主没有 setDraft：退化成 insertText 时也必须给整段 span，不能给光标 span
-{
-  let inserted = null, givenSpan = null;
+  let inserted = null, givenSpan = null, setDraftCalls = 0;
   const props = { useInput: INPUT.useInput, inputActions: {
     captureInsertion: () => ({ start: 6, end: 6, draftRev: 3 }),
-    insertText: (txt, span) => { inserted = txt; givenSpan = span; },
+    insertText: (txt, span) => { inserted = txt; givenSpan = span; }, // 宿主成功时返回 undefined
+    setDraft: () => { setDraftCalls += 1; },
   } };
   let t = fresh(props);
   await btn(t).onClick();
   await flush();
   t = render(props);
   actBtn(t, "用这条").props.onClick();
-  assert.equal(inserted, "改写结果", "无 setDraft 时仍要能写回");
+  assert.equal(inserted, "改写结果", "「用这条」要把整段草稿换成改写结果");
+  assert.equal(setDraftCalls, 0, "有 insertText 就不该走无返回值的 setDraft");
   // 逐字段比：span 是在 vm 沙箱里建的，deepEqual 跨 realm 会因原型不同而误判。
-  assert.equal(givenSpan.start, 0, "fallback 的 span 必须覆盖整段草稿，否则是追加");
-  assert.equal(givenSpan.end, 6);
-  assert.equal(givenSpan.draftRev, 3);
+  assert.equal(givenSpan.start, 0, "span 必须覆盖整段草稿，否则是追加");
+  assert.equal(givenSpan.end, 6, "end 用生成时那份草稿的长度，不是点击那一刻的");
+  assert.equal(givenSpan.draftRev, 3, "draftRev 交给宿主做 revision 校验");
+  const btnEl = t.kids.find((k) => k && k.type === "button");
   t = render(props);
-  assert.equal(panel(t), undefined, "写回后自动收起面板");
+  assert.equal(panel(t), undefined, "写回成功才收起面板");
+  assert.ok((btnEl.__focused ?? 0) > 0, "写回后面板消失，焦点要回到图标按钮（别丢到 body）");
 }
-// insertText 被宿主拒绝（revision 漂移返回 false）：必须留在面板上提示，不许静默
+// span 的 end 必须是**原始**草稿长度：草稿带前导空白时按 trim 长度切会错位，切成半截原文
 {
-  const props = { useInput: INPUT.useInput, inputActions: { insertText: () => false } };
+  let givenSpan = null;
+  const props = { useInput: useInputOf({ draft: "  帮我写个爬虫", draftRev: 3 }),
+    inputActions: { insertText: (txt, span) => { givenSpan = span; } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  assert.equal(givenSpan.end, 8, "span.end 要覆盖原始草稿（2 空格 + 6 字），否则只剩半截原文");
+}
+// 老宿主没有 insertText：退化成 setDraft（整段替换），并回读确认真的写进去了
+{
+  let composer = "帮我写个爬虫";
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }),
+    inputActions: { setDraft: (txt) => { composer = txt; } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  assert.equal(composer, "改写结果", "老宿主仍要能整段替换");
+  t = render(props); // 草稿发布 → 回读确认
+  t = render(props);
+  assert.equal(panel(t), undefined, "回读确认写进去了才收起面板");
+}
+// 老宿主 setDraft 抛错：必须留在面板上提示，不许静默当成功
+{
+  const props = { useInput: INPUT.useInput, inputActions: { setDraft: () => { throw new Error("编辑器只读"); } } };
   let t = fresh(props);
   await btn(t).onClick();
   await flush();
   t = render(props);
   actBtn(t, "用这条").props.onClick();
   t = render(props);
-  assert.ok(panel(t), "写回被拒时不该收起面板");
-  assert.match(String(msgOf(t).kids[0] ?? ""), /手动复制/, "被拒要给出可操作的提示");
+  assert.ok(panel(t), "写不进去时不该收起面板");
+  assert.match(String(msgOf(t).kids[0] ?? ""), /手动复制/, "写不进去要给出可操作的提示");
+}
+// #34：草稿里有引用/附件 chip（insertText 的 span 在 detect 坐标里映射不上）→
+// 不硬塞，也不能静默失败：两段式确认「仍然写回」才走整段 setDraft。
+{
+  let composer = "帮我写个爬虫";
+  let writes = 0;
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }),
+    inputActions: {
+      insertText: () => false, // chip：整段 span 映射不上，宿主返回 false
+      setDraft: (txt) => { writes += 1; composer = txt; },
+    } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  t = render(props);
+  assert.ok(panel(t), "不许直接整段覆盖（会清掉引用），也不许静默收起");
+  assert.match(String(msgOf(t).kids[0] ?? ""), /引用|附件/, "要说清代价是清掉引用/附件");
+  assert.equal(writes, 0, "确认之前一次都不许写");
+  assert.ok(actBtn(t, "仍然写回"), "面板里要有第二段：仍然写回");
+  assert.ok(actBtn(t, "取消"), "面板里要有取消");
+  actBtn(t, "仍然写回").props.onClick();
+  assert.equal(writes, 1, "确认之后才走 setDraft");
+  assert.equal(composer, "改写结果");
+  t = render(props);
+  t = render(props);
+  assert.equal(panel(t), undefined, "回读确认写进去了才收起面板");
+}
+// #34 取消：退回去，一个字节都不写
+{
+  const props = { useInput: INPUT.useInput,
+    inputActions: { insertText: () => false, setDraft: () => { throw new Error("取消之后不该写"); } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  t = render(props);
+  actBtn(t, "取消").props.onClick();
+  t = render(props);
+  assert.ok(panel(t), "取消后面板留着");
+  assert.ok(actBtn(t, "用这条"), "取消后回到正常两个按钮");
+  assert.equal(actBtn(t, "仍然写回"), undefined, "确认态要收掉");
+}
+// #35：改了又撤销回原文（revision 变了、内容逐字相同）→ 要能写回，用当次渲染的 rev
+{
+  let composer = "帮我写个爬虫";
+  let rev = 3;
+  let givenSpan = null;
+  const props = { useInput: useInputOf({ get draft() { return composer; }, get draftRev() { return rev; } }),
+    inputActions: { insertText: (txt, span) => { givenSpan = span; } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  rev = 9; // 用户改了又撤销：内容回到原样，revision 已经前进
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  assert.ok(givenSpan, "内容相同就该正常写回");
+  assert.equal(givenSpan.draftRev, 9, "内容相同时要用当次渲染的 revision，旧 rev 会被宿主当冲突");
+  t = render(props);
+  assert.equal(panel(t), undefined, "写进去了就收起面板");
+}
+// #39：老宿主静默拒绝（收下但不改草稿）不能拖到用户下次输入才报
+{
+  let composer = "帮我写个爬虫";
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }),
+    inputActions: { setDraft: () => {} } }; // 收下，但草稿一个字符都没变
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  t = render(props); // 紧邻的那次：草稿没变，还在等宿主发布
+  composer = "用户后来打的字"; // 用户早忘了那次点击，接着输入
+  t = render(props); // 隔了两轮渲染：过期核对必须丢掉
+  t = render(props); // 再渲染一次，让（不该出现的）提示有机会落到树上
+  assert.equal(String(msgOf(t).kids[0] ?? ""), "", "过期的那次核对要丢掉，别把提示砸到用户脸上");
+}
+// 老宿主 setDraft 抛错：必须留在面板上提示，不许静默当成功
+{
+  const props = { useInput: INPUT.useInput, inputActions: { setDraft: () => { throw new Error("编辑器只读"); } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  t = render(props);
+  assert.ok(panel(t), "写不进去时不该收起面板");
+  assert.match(String(msgOf(t).kids[0] ?? ""), /手动复制/, "写不进去要给出可操作的提示");
+}
+// insertText 自己抛错（宿主边提交边拆编辑器之类）也要挡住，不能把异常甩出去
+{
+  const props = { useInput: INPUT.useInput, inputActions: { insertText: () => { throw new Error("boom"); } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  actBtn(t, "用这条").props.onClick(); // 不抛 = 通过
+  t = render(props);
+  assert.ok(panel(t), "抛错时留在面板上");
+  assert.ok(actBtn(t, "仍然写回"), "抛错也只走到「确认后整段写」这一档，不硬写");
+}
+// #1：生成之后输入框被改过 —— 这一下写回就是覆盖用户的新输入，必须先拦住
+{
+  let composer = "帮我写个爬虫";
+  let inserted = null;
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }),
+    inputActions: { insertText: (txt) => { inserted = txt; } } };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  composer = "另一个需求"; // 用户又改了输入框
+  t = render(props);
+  actBtn(t, "用这条").props.onClick();
+  t = render(props);
+  assert.equal(inserted, null, "草稿变过就不许写回（会覆盖用户新输入）");
+  assert.ok(panel(t), "留在面板上让人看见原因");
+  assert.match(String(msgOf(t).kids[0] ?? ""), /草稿已变动/);
 }
 
 // --- 改完草稿可重新生成：以当下草稿为准 ---
@@ -556,6 +735,184 @@ const getModelIcon = (props, m) => deepFind(render(props, m), (k) => k?.props?.c
   t = render(props);
   assert.equal(panel(t), undefined, "Esc 应当收起面板");
   assert.equal(stopped, 1, "Esc 要 stopPropagation，否则宿主会把 Esc 当成关输入框/取消");
+}
+
+// --- #5/#4：生成中焦点掉到 body 也要能 Esc（document 级兜底），关面板要顺带掐请求 ---
+{
+  const m2 = await mountClient();
+  let land = null, sig = null;
+  sandbox.fetch = (url, init) => {
+    if (init?.method === "POST") { sig = init.signal; return new Promise((_, rej) => { land = rej; }); }
+    return fakeFetch(url, init);
+  };
+  let t = fresh(INPUT, m2);
+  const chain = btn(t).onClick(); // 故意不 await：POST 挂在 fetch 里
+  await flush();
+  t = render(INPUT, m2); // open=true 的那次渲染才跑 effect，监听这时才挂上
+  const docKeys = m2.doc.listeners.keydown ?? [];
+  assert.equal(docKeys.length, 1,
+    "面板开着要在 document 上兜一层 Esc：生成中按钮 disabled、焦点会掉到 body，wrap 收不到键");
+  docKeys[0]({ key: "Escape", stopPropagation() {} });
+  assert.ok(sig, "先确认 POST 带上了 AbortSignal");
+  assert.equal(sig.aborted, true, "关面板要真的掐掉在途请求，别让宿主一路烧到 60s");
+  t = render(INPUT, m2);
+  assert.equal(panel(t), undefined, "焦点不在 wrap 里时 Esc 也要关得掉面板");
+  land?.(new Error("aborted"));
+  await chain.catch(() => {});
+  assert.equal((m2.doc.listeners.keydown || []).length, 0, "面板关了要解绑 document 监听");
+  sandbox.fetch = fakeFetch;
+}
+// --- #4：目录还在路上时把面板关掉 —— 这条链路作废，绝不能「关了面板还发一次改写」 ---
+{
+  const m3 = await mountClient(); // 新页面 = 目录缓存空的，第一次 GET 一定真发
+  let releaseGet = null;
+  sandbox.fetch = (url, init) => {
+    if ((init?.method ?? "GET") === "GET") {
+      return new Promise((resolve) => { releaseGet = () => resolve(fakeFetch(url, init)); });
+    }
+    return fakeFetch(url, init);
+  };
+  let t = fresh(INPUT, m3);
+  const chain = btn(t).onClick(); // 卡在「等目录回来」
+  await flush();
+  assert.ok(releaseGet, "第一次点开要先拉目录（这里故意把它挂住）");
+  t = render(INPUT, m3);
+  await btn(t).onClick(); // 再点一次 = 收起面板（目录还没回来）
+  releaseGet();
+  await chain;
+  await flush();
+  t = render(INPUT, m3);
+  assert.equal(panel(t), undefined, "面板已经关了");
+  assert.equal(calls.filter((c) => c.method === "POST").length, 0, "关了面板就不许再发改写请求");
+  sandbox.fetch = fakeFetch;
+}
+// --- #6：面板要有 aria 关联 + 对话框语义（读屏/键盘才知道按钮控制的是哪块） ---
+{
+  let t = fresh(INPUT);
+  const id = btn(t)["aria-controls"];
+  assert.ok(typeof id === "string" && id.length > 0, "按钮要用 aria-controls 指明它控制哪个面板");
+  await btn(t).onClick();
+  await flush();
+  t = render(INPUT);
+  const p = panel(t);
+  assert.equal(p.props.id, id, "面板 id 必须与按钮的 aria-controls 对上");
+  assert.equal(p.props.role, "dialog");
+  assert.equal(p.props["aria-modal"], "true", "浮层面板要报 aria-modal");
+  assert.equal(p.props["aria-labelledby"], id + "-title", "aria-modal 必须配 aria-labelledby，别只留半套");
+  assert.equal(p.props["aria-label"], undefined, "有 labelledby 就不该再叠一个 aria-label 抢名字");
+  const titleEl = deepFind(p, (k) => k && k.props && k.props.className === "po-title" && k.props.id);
+  assert.equal(titleEl.props.id, id + "-title", "标题节点要有 aria-labelledby 指的那个 id");
+  assert.equal(p.props.tabIndex, -1, "面板本身要可聚焦（焦点管理用）");
+}
+// --- #8：面板里的旧结果不能跨到「输入框已经变了」的下一次 ---
+{
+  let composer = "帮我写个爬虫";
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }), inputActions: INPUT.inputActions };
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  assert.equal(deepFind(panel(t), (k) => k.type === "textarea").props.value, "改写结果", "先有一份结果");
+  await btn(t).onClick(); // 收起
+  await flush();
+  composer = ""; // 用户清空了输入框
+  t = render(props);
+  await btn(t).onClick(); // 再打开
+  await flush();
+  t = render(props);
+  assert.ok(panel(t), "空草稿也开面板（说原因）");
+  assert.equal(deepFind(panel(t), (k) => k.type === "textarea").props.value, "",
+    "#8：输入框已经变了，面板里的旧结果必须清掉，否则「用这条」会把旧内容写进新草稿");
+}
+
+// --- #33：焦点管理。开面板聚焦文本框；Tab 在面板内成环（aria-modal 不能是假的） ---
+{
+  let t = fresh(INPUT);
+  await btn(t).onClick();
+  await flush();
+  t = render(INPUT);
+  const ta = deepFind(panel(t), (k) => k.type === "textarea");
+  assert.ok((ta.__focused ?? 0) > 0, "面板一打开焦点就该进文本框，别让人再 Tab 一圈找输入点");
+}
+{
+  const m4 = await mountClient();
+  let t = fresh(INPUT, m4);
+  await btn(t).onClick();
+  await flush();
+  t = render(INPUT, m4);
+  const keys = m4.doc.listeners.keydown ?? [];
+  assert.equal(keys.length, 1, "面板开着要挂一层 document keydown（Esc + Tab 环）");
+  const panelEl = panel(t);
+  const list = panelEl.querySelectorAll();
+  assert.ok(list.length >= 4, "面板里要能数出可聚焦控件（下拉/文本框/按钮）");
+  let prevented = 0;
+  m4.doc.activeElement = list[list.length - 1];
+  keys[0]({ key: "Tab", shiftKey: false, preventDefault: () => { prevented += 1; } });
+  assert.equal(prevented, 1, "最后一个控件上按 Tab 必须自己拦下，否则焦点穿到背后页面");
+  assert.equal(m4.doc.activeElement, list[0], "Tab 从末尾回卷到开头");
+  m4.doc.activeElement = list[0];
+  keys[0]({ key: "Tab", shiftKey: true, preventDefault: () => {} });
+  assert.equal(m4.doc.activeElement, list[list.length - 1], "Shift+Tab 从开头回卷到末尾");
+  m4.doc.activeElement = { __inWrap: false }; // 焦点莫名其妙跑到面板外
+  keys[0]({ key: "Tab", shiftKey: false, preventDefault: () => {} });
+  assert.equal(m4.doc.activeElement, list[0], "焦点在面板外时要拉回面板第一个控件");
+  m4.doc.activeElement = list[1];
+  prevented = 0;
+  keys[0]({ key: "Tab", shiftKey: false, preventDefault: () => { prevented += 1; } });
+  assert.equal(prevented, 0, "中间的控件交给浏览器自己走，别抢（否则 Shift+Tab 会乱跳）");
+}
+
+// --- #40：Esc 只在我们「有份」的时候管，不能吞掉宿主的 Esc ---
+{
+  const m6 = await mountClient();
+  let t = fresh(INPUT, m6);
+  await btn(t).onClick();
+  await flush();
+  t = render(INPUT, m6);
+  const keys = m6.doc.listeners.keydown ?? [];
+  let stopped = 0;
+  const ev = () => ({ key: "Escape", stopPropagation: () => { stopped += 1; } });
+  m6.doc.activeElement = { __inWrap: false }; // 用户在宿主的浮层/控件里按 Esc
+  keys[0](ev());
+  t = render(INPUT, m6);
+  assert.ok(panel(t), "焦点在宿主别处时 Esc 归宿主，我们不许顺手关面板");
+  assert.equal(stopped, 0, "更不许把这次 Esc 吞掉（宿主菜单会关不掉）");
+  const inside = deepFind(panel(t), (k) => k.type === "textarea");
+  const btnEl = t.kids.find((k) => k && k.type === "button"); // Esc 前那棵树的按钮（ref 指着它）
+  m6.doc.activeElement = inside; // 焦点在我们的面板里
+  keys[0](ev());
+  assert.equal(stopped, 1, "焦点在面板里时 Esc 是我们的：要 stopPropagation");
+  t = render(INPUT, m6);
+  assert.equal(panel(t), undefined, "并且关掉面板");
+  assert.ok((btnEl.__focused ?? 0) > 0, "关掉后焦点回到图标按钮");
+}
+
+// --- #36：等目录期间用户改了草稿 → 作废链路，不许按旧文本发出去 ---
+{
+  const m5 = await mountClient();
+  let releaseGet = null;
+  sandbox.fetch = (url, init) => {
+    if ((init?.method ?? "GET") === "GET") {
+      return new Promise((resolve) => { releaseGet = () => resolve(fakeFetch(url, init)); });
+    }
+    return fakeFetch(url, init);
+  };
+  let composer = "帮我写个爬虫";
+  const props = { useInput: useInputOf({ get draft() { return composer; }, draftRev: 3 }), inputActions: INPUT.inputActions };
+  let t = fresh(props, m5);
+  const chain = btn(t).onClick(); // 卡在等目录
+  await flush();
+  assert.ok(releaseGet, "先确认卡在目录上");
+  composer = "现改的需求"; // 用户边等边改
+  t = render(props, m5);
+  releaseGet();
+  await chain;
+  await flush();
+  t = render(props, m5);
+  assert.equal(calls.filter((c) => c.method === "POST").length, 0,
+    "旧文本不该发出去；也不许按新文本自动重跑（那是一次没人要求的调用）");
+  assert.match(String(msgOf(t).kids[0] ?? ""), /草稿已更新/, "要说清为什么这次没结果");
+  sandbox.fetch = fakeFetch;
 }
 
 // --- 空草稿：开面板但不发请求，且给提示 ---
@@ -754,9 +1111,12 @@ const getModelIcon = (props, m) => deepFind(render(props, m), (k) => k?.props?.c
     price: null, priceSource: null, cost: null, storeName: "prompt-optimizer-usage.json" };
   const page = await mountClient();
   const renderCard = () => {
-    ui.cur = 0; ui.refCur = 0; ui.effectCur = 0;
+    ui.cur = 0; ui.refCur = 0; ui.effectCur = 0; ui.pending = [];
     inRender = true;
-    try { return page.settings.Comp({ view: "page" }).type(); } finally { inRender = false; }
+    let tree2;
+    try { tree2 = page.settings.Comp({ view: "page" }).type(); } finally { inRender = false; }
+    commitEffects();
+    return tree2;
   };
   ui.s.length = 0; ui.refs.length = 0; ui.effects.length = 0;
   calls.length = 0;
@@ -1450,9 +1810,12 @@ assert.equal(catRoute.payload.value.default, null, "取不到默认模型就是 
   const renderCard = () => {
     const el = page.settings.Comp({ view: "page" });
     assert.ok(el && typeof el.type === "function", "page 视图要回表单组件");
-    ui.cur = 0; ui.refCur = 0; ui.effectCur = 0;
+    ui.cur = 0; ui.refCur = 0; ui.effectCur = 0; ui.pending = [];
     inRender = true;
-    try { return el.type(); } finally { inRender = false; }
+    let tree2;
+    try { tree2 = el.type(); } finally { inRender = false; }
+    commitEffects();
+    return tree2;
   };
   const cardSel = (tree) => deepFind(tree, (k) => k && k.type === "select");
   settingsModel = null;
@@ -1715,6 +2078,233 @@ assert.equal(catRoute.payload.value.default, null, "取不到默认模型就是 
       headers: { host: "127.0.0.1:19387", origin: "https://evil.example" }, on() {}, destroy() {} }, r);
   });
   assert.equal(evil.status, 403, "跨站 Origin 一样要挡住设置路由");
+}
+
+// --- #3：客户端中途走了（关面板/切会话 → fetch abort）要真的停手，别再烧 60s ---
+{
+  let r;
+  const { apply: ap } = await import("../lib/index.js");
+  let attempts = 0, sawSignal = null;
+  const llm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    stream: (opts) => (async function* () {
+      attempts += 1;
+      sawSignal = opts.signal;
+      // 留一点时间让 res 的 close 先到（真机是浏览器 abort 后 socket 立刻关）
+      await new Promise((res2) => setTimeout(res2, 5));
+      if (opts.signal?.aborted) { yield { type: "finish", reason: { kind: "aborted" } }; return; }
+      yield { type: "text-delta", text: "不该走到这里" };
+    })(),
+  };
+  ap({ inject: (deps, fn) => fn({
+    effect: (f) => { f(); },
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) },
+    webServer: { register: (x) => { if (x.path === "/prompt-optimizer/api") r = x; return () => {}; } },
+  }) }, { rules: { storeFile: TMP, minIntervalMs: 0, catalogTtlMs: 0 } });
+
+  const listeners = {};
+  const res = { status: 0, payload: undefined, destroyed: false, writableEnded: false,
+    on(ev, fn) { (listeners[ev] ??= []).push(fn); },
+    off(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+    writeHead(st) { this.status = st; },
+    end(t) { this.payload = JSON.parse(t); this.writableEnded = true; },
+  };
+  const req = { method: "POST", url: "/prompt-optimizer/api",
+    headers: { host: "127.0.0.1:19387", "content-type": "application/json" },
+    on(ev, fn) { this[ev] = fn; }, destroy() {} };
+  const done = r.handler(req, res);
+  setTimeout(() => {
+    req.data(Buffer.from(JSON.stringify({ text: "hi" })));
+    req.end();
+    // 请求已经在跑了：模拟客户端 abort（浏览器关面板/切会话 → fetch 取消 → socket 关）
+    setTimeout(() => {
+      res.destroyed = true;
+      for (const fn of listeners.close ?? []) fn();
+    }, 0);
+  }, 0);
+  await done;
+  assert.equal(attempts, 1, "客户端走了就别再重试第二次（纯烧额度）");
+  assert.ok(sawSignal, "AbortSignal 要传给 llm.stream，否则取消不了");
+  assert.equal(sawSignal.aborted, true, "res close 必须 abort 当前这一次尝试");
+  assert.equal(res.payload, undefined, "socket 已销毁就不许再往上写（write-after-end 会抛）");
+}
+
+// --- #7：finish 不是 stop 却有正文 → 标 incomplete，别把半截当完整 ---
+{
+  let r;
+  const { apply: ap } = await import("../lib/index.js");
+  let mode = "max-tokens";
+  const llm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    stream: () => (async function* () {
+      yield { type: "text-delta", text: "半截提示词" };
+      yield { type: "finish", reason: { kind: mode } };
+    })(),
+  };
+  ap({ inject: (deps, fn) => fn({
+    effect: (f) => { f(); },
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) },
+    webServer: { register: (x) => { if (x.path === "/prompt-optimizer/api") r = x; return () => {}; } },
+  }) }, { rules: { storeFile: TMP, minIntervalMs: 0, catalogTtlMs: 0 } });
+  const hit = (body) => new Promise((resolve) => {
+    const res = { status: 0, payload: undefined,
+      writeHead(st) { this.status = st; },
+      end(t) { this.payload = JSON.parse(t); resolve(this); } };
+    const req = { method: "POST", url: "/prompt-optimizer/api",
+      headers: { host: "127.0.0.1:19387", "content-type": "application/json" },
+      on(ev, fn) { this[ev] = fn; }, destroy() {} };
+    r.handler(req, res).catch((e) => resolve({ status: 500, payload: { error: String(e) } }));
+    setTimeout(() => { if (typeof req.data === "function") { req.data(Buffer.from(body)); req.end(); } }, 0);
+  });
+  const cut = await hit(JSON.stringify({ text: "hi" }));
+  assert.equal(cut.status, 200, "有正文还是要交给用户（可编辑）");
+  assert.equal(cut.payload.value.incomplete, true, "max-tokens 截断必须标出来");
+  assert.equal(cut.payload.value.finish, "max-tokens");
+  mode = "stop";
+  const good = await hit(JSON.stringify({ text: "hi" }));
+  assert.equal(good.status, 200);
+  assert.equal(good.payload.value.incomplete, false, "正常 stop 不该标不完整");
+  // #38：只有 stop 算完整。本插件不挂工具，tool-calls 说明模型想调工具、正文多半只是前缀，
+  // 不能当完整结果交出去（客户端文案写「可能不完整」，不写「被截断」）。
+  mode = "tool-calls";
+  const toolish = await hit(JSON.stringify({ text: "hi" }));
+  assert.equal(toolish.status, 200);
+  assert.equal(toolish.payload.value.incomplete, true, "tool-calls 也要标不完整");
+  assert.equal(toolish.payload.value.finish, "tool-calls");
+}
+
+// --- #32：客户端在发请求体途中断开，readJson 必须立刻落地（不许等 70s 自愈） ---
+{
+  let api, settings;
+  const { apply: ap } = await import("../lib/index.js");
+  ap({ inject: (deps, fn) => fn({
+    effect: (f) => { f(); },
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) },
+    webServer: { register: (x) => {
+      if (x.path === "/prompt-optimizer/api") api = x;
+      if (x.path === "/prompt-optimizer/settings") settings = x;
+      return () => {};
+    } },
+  }) }, { rules: { storeFile: TMP, modelFile: join(TMP_DIR, "req-close-model.json"), minIntervalMs: 0, catalogTtlMs: 0 } });
+
+  const mkRes = () => ({ status: 0, payload: undefined,
+    writeHead(st) { this.status = st; },
+    end(t) { this.payload = JSON.parse(t); this.writableEnded = true; } });
+  const mkReq = (body) => {
+    const req = { method: "POST", url: "/prompt-optimizer/api",
+      headers: { host: "127.0.0.1:19387", "content-type": "application/json" },
+      handlers: {},
+      on(ev, fn) { req.handlers[ev] = fn; }, destroy() {} };
+    return req;
+  };
+
+  // a) 正常请求：end 之后迟到的 close 不能把已经写好的响应改掉
+  {
+    const res = mkRes();
+    const req = mkReq();
+    const p = api.handler(req, res);
+    await flush();
+    req.handlers.data(Buffer.from(JSON.stringify({ text: "hi" })));
+    req.handlers.end();
+    await p;
+    assert.equal(res.status, 503, "没有 llm 时照样走到 no-llm");
+    req.handlers.close?.(); // Node 收完请求体后 close 也会来
+    assert.equal(res.status, 503, "迟到�� close 不许改写已完成的响应");
+    assert.equal(res.payload.error.code, "no-llm");
+  }
+  // b) 传体途中断开：只来 close，没有 end/error
+  {
+    const res = mkRes();
+    const req = mkReq();
+    const p = api.handler(req, res);
+    await flush();
+    req.handlers.close?.(); // 客户端走了
+    const settled = await Promise.race([
+      p.then(() => "settled"),
+      new Promise((ok) => setTimeout(() => ok("hang"), 300)),
+    ]);
+    assert.equal(settled, "settled", "中途断开必须立刻落地，不能挂到 70s 自愈");
+    assert.equal(res.status, 400, "按坏请求收尾（body 没读完）");
+    assert.equal(res.payload.error.code, "bad-json");
+  }
+  // c) 断开之后额度要立刻放开：紧接着的请求不该 429
+  {
+    const res = mkRes();
+    const req = mkReq();
+    const p = api.handler(req, res);
+    await flush();
+    req.handlers.close?.();
+    await p;
+    const res2 = mkRes();
+    const req2 = mkReq();
+    const p2 = api.handler(req2, res2);
+    await flush();
+    req2.handlers.data(Buffer.from(JSON.stringify({ text: "hi" })));
+    req2.handlers.end();
+    await p2;
+    assert.equal(res2.status, 503, "取消后 inflight 必须已经释放（否则这里会是 429）");
+  }
+}
+
+// --- #37：用户自己取消的请求不许记成 failed ---
+{
+  let api, settings;
+  const { apply: ap } = await import("../lib/index.js");
+  const llm = {
+    listProviders: () => [],
+    listModels: async () => [],
+    stream: (opts) => (async function* () {
+      await new Promise((r) => setTimeout(r, 5));
+      if (opts.signal?.aborted) { yield { type: "finish", reason: { kind: "aborted" } }; return; }
+      yield { type: "text-delta", text: "x" };
+    })(),
+  };
+  ap({ inject: (deps, fn) => fn({
+    effect: (f) => { f(); },
+    llm,
+    agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) },
+    webServer: { register: (x) => {
+      if (x.path === "/prompt-optimizer/api") api = x;
+      if (x.path === "/prompt-optimizer/settings") settings = x;
+      return () => {};
+    } },
+  }) }, { rules: { storeFile: TMP, modelFile: join(TMP_DIR, "cancelled-model.json"), minIntervalMs: 0, catalogTtlMs: 0 } });
+
+  const usage = async () => {
+    const res = { status: 0, payload: undefined,
+      writeHead(st) { this.status = st; }, end(t) { this.payload = JSON.parse(t); } };
+    await settings.handler({ method: "GET", url: "/prompt-optimizer/settings",
+      headers: { host: "127.0.0.1:19387" }, on() {}, destroy() {} }, res);
+    return res.payload.value.usage;
+  };
+  const before = await usage();
+  const listeners = {};
+  const res = { status: 0, payload: undefined, destroyed: false, writableEnded: false,
+    on(ev, fn) { (listeners[ev] ??= []).push(fn); },
+    off(ev, fn) { listeners[ev] = (listeners[ev] || []).filter((f) => f !== fn); },
+    writeHead(st) { this.status = st; },
+    end(t) { this.payload = JSON.parse(t); this.writableEnded = true; },
+  };
+  const req = { method: "POST", url: "/prompt-optimizer/api",
+    headers: { host: "127.0.0.1:19387", "content-type": "application/json" },
+    on(ev, fn) { req[ev] = fn; }, destroy() {} };
+  const done = api.handler(req, res);
+  setTimeout(() => {
+    req.data(Buffer.from(JSON.stringify({ text: "hi" })));
+    req.end();
+    setTimeout(() => {
+      res.destroyed = true;
+      for (const fn of listeners.close ?? []) fn(); // 客户端关面板 → fetch abort
+    }, 0);
+  }, 0);
+  await done;
+  const after = await usage();
+  assert.equal(after.failed - before.failed, 0, "用户自己取消的请求不算失败");
+  assert.equal(after.attempts - before.attempts, 1, "那次真实调用仍要算一次尝试（额度是真花了的）");
 }
 
 console.log("ok - prompt-optimizer self-test passed");

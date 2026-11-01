@@ -118,7 +118,7 @@ pnpm add github:bansheng2000/dsh-prompt-optimizer
 **核对**：`GET /prompt-optimizer/api` 会连台账一起返回（`value.usage`），可拿来跟界面上那行对照。
 
 ## 文件
-- `lib/index.js` — 宿主侧，两条 `kind: "exact"` 路由：`/prompt-optimizer/api`（`GET` → 模型目录 + 全局设置 `value.model` + 用量台账 `value.usage`；`POST {text, model?, follow?, sessionId?, style?, template?}` → `{ok:true, value:{text, model, style, template, used, usage}}`，`used` 是**本次**请求（含重试）的用量，`usage` 是累计；模型优先级 = 请求里的 `model` > 全局设置 > 会话模型，显式 `follow: true` 跳过全局设置）与 `/prompt-optimizer/settings`（`GET` → `{model, usage}`；`POST {model}` 存设置、`POST {clear:"usage"}` 清台账）。
+- `lib/index.js` — 宿主侧，两条 `kind: "exact"` 路由：`/prompt-optimizer/api`（`GET` → 模型目录 + 全局设置 `value.model` + 用量台账 `value.usage`；`POST {text, model?, follow?, sessionId?, style?, template?}` → `{ok:true, value:{text, model, style, template, used, usage, incomplete, finish}}`，`used` 是**本次**请求（含重试）的用量，`usage` 是累计；`finish` 是模型的终止原因，`incomplete: true` 表示「有正文但 finish 不是 stop」（被 token 预算或取消截断），客户端会提示可能不完整；模型优先级 = 请求里的 `model` > 全局设置 > 会话模型，显式 `follow: true` 跳过全局设置）与 `/prompt-optimizer/settings`（`GET` → `{model, usage}`；`POST {model}` 存设置、`POST {clear:"usage"}` 清台账）。
 - `lib/client.js` — 浏览器侧 `window.__ModuleLoader__.load` 工厂：注册两个 slot 条目——`conversation.input.right`（`prompt-optimizer`，输入框右侧按钮）与 `plugins.row.config`（键 `dsh-prompt-optimizer#prompt-optimizer`，插件详情页的「模型」设置，`view: "summary"` 回文字、`view: "page"` 回表单）。样式以 `.po-wrap`（聊天页）与 `.po-settings`（详情页卡片）为作用域根。
 - `lib/optimize.js` — 纯逻辑（校验 / 剥围栏 / system prompt 组装 `buildSystemPrompt(style, template)` / `pickModel` / `pickStyle` / `pickTemplate`），不 import 宿主，可单独自测。
 - `test/selftest.mjs` — `node test/selftest.mjs`，不连宿主。
@@ -130,8 +130,13 @@ pnpm add github:bansheng2000/dsh-prompt-optimizer
 - CSS 作用域必须落在**自己渲染的真实祖先**（`.po-wrap`）上。`data-plugin-css` 是打在 `<style>` 标签自己身上的去重标记，不在祖先链里，拿它做前缀会让所有规则静默失效。
 - `--dsw-*` token 名以 asar 实测为准（423 个），拼错同样静默失效。测试里有白名单挡着。
 - 面板不能靠第二个 slot 承载：宿主 `conversation.input.overlay` 锚点是 `height:0;position:absolute`，所以面板绝对定位挂在现有 `.po-wrap` 内。宿主 `.RlGAzG_card` 没有 `overflow:hidden`，不会被裁掉。
-- `inputActions.insertText` 成功时返回 `undefined`，被拒（revision 漂移）时返回 `false`——两者都可能，必须先 `typeof` 判断函数在不在，否则 props 缺失会静默走完。
-- **写回整段草稿只能用 `setDraft`。** `insertText(span, text)` 替换的是**你传进去的那个 span**，而 `captureInsertion()` 返回的是光标位置（塌缩 span）——用它会把改写结果追加到原文**后面**。`setDraft(text)` 的语义是「替换整段草稿」（清空 → 按换行拆段重写 → 光标落到末尾），才是「把原内容换掉」。
+- `inputActions.insertText(text, span)` 会自己校验 revision：`span.draftRev !== 当前 rev`、phase 是 submitting/adjudicating、或 span 越界（草稿含引用 chip 时 detect 长度 ≠ 剪贴板长度）都返回 `false`；成功返回 `true`（更老的实现返回 `undefined`）。所以判定只认 `!== false`。
+- **写回整段草稿优先 `insertText`，`setDraft` 只是老宿主和「草稿含 chip」的退路。** span 必须覆盖整段 `{start: 0, end: 生成时那份草稿的原始长度}`——`captureInsertion()` 返回的是光标位置（塌缩 span），拿它写回会把结果追加到原文**后面**；长度也不能用 `trim()` 之后的（前导空白会切错位）。`draftRev` 用当次渲染的值：内容逐字相同时（用户改了又撤销）拿旧 rev 会被宿主当冲突拒掉。
+- **带引用/附件 chip 的草稿写不回去**（整段 span 在 detect 坐标里映射不上，`insertText` 必返回 false），只能整段 `setDraft`，而那会清掉 chip —— 所以是面板内两段式确认（「仍然写回」/「取消」），不用原生 confirm。
+- `setDraft(text)` 的语义是「替换整段草稿」（清空 → 按换行拆段重写 → 光标落到末尾），但**没有返回值**，写完必须自己回读确认（`props.useInput` 下次发布的 `draft`），否则写失败会静默当成功、面板一收用户以为写上了。回读只核对紧邻的那一次渲染，免得隔很久把「没写进去」砸到用户脸上。
+- 面板是 `role="dialog" aria-modal="true"`，那就得真有焦点陷阱：`document` 上的 keydown 拦截 Tab，在面板内首尾环回（`:focus` 顺序由 `querySelectorAll` 决定，排除 disabled），Esc 关面板并把焦点还给图标按钮；Esc 只在焦点落在自己这块（或没人认领的 body）时才处理并 `stopPropagation`，否则放行给宿主。
+- `req` 的 `'close'` 必须监听：客户端在**发请求体途中**断开时只有 close、没有 error/end，不 `finish` 的话 handler 挂着、`inflight` 释放不了，只能等 `timeoutMs+10s` 自愈，那段时间所有请求都回 429。正常请求结束后 close 也会来，靠 `done` 标志幂等挡掉。
+- 取消（`res` close → abort）**不计入台账的 failed**（用户自己关面板不该看起来像上游故障），但那次真实调用仍算一次 `attempts`。`finish.kind` 只有 `stop` 算完整，`tool-calls`/`max-tokens`/`aborted` 都标 `incomplete`（客户端文案写「可能不完整」，不写「被截断」）。
 - 客户端 hook 只能在渲染期调用：`props.useInput` 是宿主 `materializeStandardBinding` 生成的 React selector hook（`useSyncExternalStoreWithSelector`），写进 `onClick`/`async` 回调会抛 hook 规则错误并被未处理 rejection 吞掉，表现为「点了没反应」。
 - 窄屏不能按图标对齐面板：宿主在 `<=640px` 会重排输入框那一行，图标可能落到屏幕最左，`absolute + right:0` 的面板必然出屏。用 `position:fixed` + `left/right` 双向锚定贴视口，并显式把 base 的 `bottom` 盖成 `auto`。
 - **桌面端面板出屏**：面板 `right: 0` 贴图标往左展开 420px，图标离视口左边不够一整面板宽时整块出屏（左侧栏一开必现）。解法是 `transform: translateX(var(--po-shift, 0px))` + 开面板时按锚点**右缘**算左溢出：`8 + panel.offsetWidth - wrap.getBoundingClientRect().right`。两条细节：清零必须 `removeProperty`（赋空串会让 `var()` 解析失败，整条 `transform` 变 invalid）；算溢出必须用锚点**右缘**（`right:0` 时面板左缘 = 锚点右缘 - 面板宽，用 `left` 算会整块偏一个面板宽）。窄屏 `@media` 里补 `transform: none`。
