@@ -63,6 +63,10 @@ assert.equal(normalizePromptify("前\n```\n中\n```\n后").includes("中"), true
 
 // --- prompt 形状 ---
 assert.ok(SYSTEM_PROMPT.includes("只输出改写后的提示词正文"));
+assert.ok(SYSTEM_PROMPT.includes("{{变量}} 占位符逐字保留"),
+  "system prompt 必须要求逐字保留 {{变量}}：否则改写时会被改名或填成具体值");
+assert.equal(normalizePromptify("  给 {{城市}} 写一份周报  "), "给 {{城市}} 写一份周报",
+  "归一化只剥围栏和首尾空白，不能碰变量占位符");
 assert.equal(userPrompt("A"), "把下面这段口语化需求改写成提示词：\n\nA");
 
 // --- fail ---

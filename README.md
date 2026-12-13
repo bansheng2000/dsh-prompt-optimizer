@@ -142,3 +142,7 @@ pnpm add github:bansheng2000/dsh-prompt-optimizer
 - **桌面端面板出屏**：面板 `right: 0` 贴图标往左展开 420px，图标离视口左边不够一整面板宽时整块出屏（左侧栏一开必现）。解法是 `transform: translateX(var(--po-shift, 0px))` + 开面板时按锚点**右缘**算左溢出：`8 + panel.offsetWidth - wrap.getBoundingClientRect().right`。两条细节：清零必须 `removeProperty`（赋空串会让 `var()` 解析失败，整条 `transform` 变 invalid）；算溢出必须用锚点**右缘**（`right:0` 时面板左缘 = 锚点右缘 - 面板宽，用 `left` 算会整块偏一个面板宽）。窄屏 `@media` 里补 `transform: none`。
 - **DSH 版本闸门（0.2.1-rc.2 起）**：`@deepseek-ai/dsh-app-boot` 的 `unmetRequirements()` 先看 manifest **顶层** `engines.dsh`——存在就**只**按它裁决、peerDependencies 完全忽略；不存在才逐个校验 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 的 peer 区间（`semver.satisfies(runtime, range, { includePrerelease: true })`）。不满足 → `evaluatePluginCompatibility` 出 issue → 该 bundle 启动期整层跳过（不崩、不动数据，表现为插件静默消失，只能靠豁免放行）。写在 `dsh.engines.dsh` 下的区间**不被这个闸门消费**，`dsh.compatibility.dshReleases` 也无人消费（本包已把这两处死元数据从 manifest 移除，只留 peer 区间）。
 - **peer 区间要写全**：`^0.1.7-rc.1 || ^0.2.0-rc.1` 覆盖 0.1.7 与整个 0.2.x 线；只写 `^0.1.7-rc.1` 会在用户升级 DSH 后 fail-closed、插件静默消失（预发布版靠 `includePrerelease: true` 参与判定）。
+
+## 变更记录
+
+- **261213.21.30** — 修：改写时 `{{变量}}` 占位符会被改名或填成具体值。system prompt 增加「逐字保留、任何情况下都不许填值」约束。
