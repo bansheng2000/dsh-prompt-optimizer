@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 const TMP_DIR = join(tmpdir(), "po-usage-test-" + process.pid);
 const TMP = join(TMP_DIR, "usage.json");
 rmSync(TMP_DIR, { recursive: true, force: true });
-import { checkRequest, isBlankText, normalizePromptify, SYSTEM_PROMPT, userPrompt, fail } from "../lib/optimize.js";
+import { checkRequest, checkIterate, isBlankText, normalizePromptify, SYSTEM_PROMPT, ITERATE_SYSTEM_PROMPT, userPrompt, userPromptForIterate, buildIteratePrompt, fail } from "../lib/optimize.js";
 
 // --- checkRequest ---
 assert.deepEqual(checkRequest({ text: "帮我写个爬虫" }), { ok: true, text: "帮我写个爬虫" });
@@ -683,6 +683,36 @@ const getModelIcon = (props, m) => deepFind(render(props, m), (k) => k?.props?.c
   assert.equal(posts[1].body.text, "改过的需求", "重新生成必须用当下草稿，而不是上次的文本");
 }
 
+// --- 多轮「继续改」：以面板里这一版为原稿，就地替换，不读输入框草稿 ---
+{
+  const props = INPUT;
+  let t = fresh(props);
+  await btn(t).onClick();
+  await flush();
+  t = render(props);
+  const iterOf = (tree) => panelRows(tree).flatMap((r) => r.kids)
+    .find((k) => k && k.props && k.props.className === "po-iter-in");
+  const textOf = (tree) => deepFind(panel(tree), (k) => k && k.props && k.props.className === "po-text");
+  // 开面板即自动生成第一版（老行为），所以这时已经有结果了。
+  assert.equal(textOf(t).props.value, "改写结果");
+  assert.ok(iterOf(t), "有结果后面板要出现「再改一句」输入框");
+  assert.equal(actBtn(t, "按这句改").props.disabled, true, "没写要求时「按这句改」禁用");
+  iterOf(t).props.onChange({ target: { value: "更简洁" } });
+  t = render(props);
+  assert.equal(actBtn(t, "按这句改").props.disabled, false, "写了要求就该能点");
+  calls.length = 0;
+  await actBtn(t, "按这句改").props.onClick();
+  await flush();
+  const post = calls.find((c) => c.method === "POST");
+  assert.ok(post, "继续改要发一次 POST");
+  assert.equal(post.body.instruction, "更简洁", "请求要带那句修改要求");
+  assert.equal(post.body.previous, "改写结果", "请求要以面板里这一版为原稿");
+  assert.equal(post.body.text, "改写结果", "text 兜底也放这一版，绝不读输入框草稿");
+  t = render(props);
+  assert.equal(textOf(t).props.value, "改写结果", "成功后文本框就地换成新版");
+  assert.equal(iterOf(t).props.value, "", "成功后清空那句要求");
+}
+
 // --- 选模型：带上 {provider, model} ---
 {
   const props = { useInput: INPUT.useInput, inputActions: INPUT.inputActions };
@@ -1292,6 +1322,28 @@ assert.equal(catRoute.payload.value.default, null, "取不到默认模型就是 
   assert.ok(!buildSystemPrompt("standard", false).includes("模板模式"));
 }
 
+// --- 多轮「继续改」（纯逻辑）---
+{
+  assert.equal(checkIterate({}), null, "没有 instruction 不算继续改，走单轮");
+  assert.equal(checkIterate({ instruction: "   " }), null, "空白 instruction 也不算继续改");
+  assert.equal(checkIterate({ instruction: 42 }), null, "非字符串 instruction 当没传");
+  assert.deepEqual(checkIterate({ previous: " 旧版 ", instruction: " 更简洁 " }),
+    { ok: true, previous: "旧版", instruction: "更简洁" }, "继续改要回 trim 后的两段");
+  const noPrev = checkIterate({ instruction: "更简洁" });
+  assert.equal(noPrev.status, 400);
+  assert.equal(noPrev.error.code, "empty-previous", "明确是继续改却没原稿：要报错，不能拿空原稿去改");
+  assert.equal(checkIterate({ previous: "p", instruction: "改".repeat(2001) }).error.code, "instruction-too-long");
+  assert.equal(checkIterate({ previous: "改".repeat(8001), instruction: "改" }).error.code, "previous-too-long");
+  // 按码点算：2000 个 emoji 恰好不超限（用 .length 会算成 4000 被误拒）
+  assert.equal(checkIterate({ previous: "p", instruction: "🙂".repeat(2000) }).ok, true);
+  assert.equal(buildIteratePrompt().startsWith(ITERATE_SYSTEM_PROMPT), true, "默认继续改 prompt = iterate 基底");
+  assert.ok(!buildIteratePrompt().includes("模板模式"), "没开模板就不带模板段");
+  assert.match(buildIteratePrompt("standard", true), /\{\{变量名\}\}/, "模板模式在继续改里同样生效");
+  assert.match(buildIteratePrompt("review"), /审查型/, "风格在继续改里同样生效");
+  assert.ok(!SYSTEM_PROMPT.includes("只改提示词本身"), "单轮 prompt 不能被继续改的指令串味");
+  assert.match(userPromptForIterate("旧版提示词", "更简洁"), /这是现有提示词：[\s\S]*旧版提示词[\s\S]*更简洁/);
+}
+
 
 // --- 宿主必须真的按客户端选的模型去调，并回显实际用的那个 ---
 // 上面的 call() 假 ctx 没有 llm.stream，POST 在 503 就返回了，走不到模型解析——
@@ -1303,7 +1355,7 @@ assert.equal(catRoute.payload.value.default, null, "取不到默认模型就是 
     listProviders: () => [{ id: "p-only", name: "Only" }, { id: "p-empty", name: "Empty" }],
     listModels: async (id) => (id === "p-empty" ? [] : [{ id: "m-only", name: "Only Model" }]),
     stream: (opts) => {
-      used = { provider: opts.provider, model: opts.model, system: opts.system, maxTokens: opts.maxTokens, sessionId: opts.sessionId };
+      used = { provider: opts.provider, model: opts.model, system: opts.system, maxTokens: opts.maxTokens, sessionId: opts.sessionId, messages: opts.messages };
       return (async function* () { yield { type: "text-delta", text: "改写后的正文" }; })();
     },
   };
@@ -1356,6 +1408,33 @@ assert.equal(catRoute.payload.value.default, null, "取不到默认模型就是 
   const plainRun = await callWith("POST", JSON.stringify({ text: "hi" }));
   assert.equal(plainRun.status, 200);
   assert.equal(used.system, SYSTEM_PROMPT, "不传风格/模板时必须与旧版 system prompt 逐字一致");
+  // 多轮「继续改」：previous+instruction 同时存在 → 换 iterate prompt，user 消息带两段，仍只调一次
+  const iter = await callWith("POST", JSON.stringify({ text: "输入框草稿", previous: "旧版提示词", instruction: "更简洁" }));
+  assert.equal(iter.status, 200, "带 previous+instruction 应成功");
+  assert.match(String(used.system), /只改提示词本身/, "继续改要用 iterate prompt");
+  assert.notEqual(used.system, SYSTEM_PROMPT, "继续改不能复用单轮 system prompt");
+  const iterUser = String(used.messages?.[0]?.content?.[0]?.text ?? "");
+  assert.match(iterUser, /旧版提示词/, "user 消息要带上一版结果");
+  assert.match(iterUser, /更简洁/, "user 消息要带那句修改要求");
+  assert.ok(!iterUser.includes("输入框草稿"), "继续改不读输入框草稿");
+  const iterStyled = await callWith("POST", JSON.stringify({ text: "x", previous: "旧版", instruction: "更简洁", style: "review" }));
+  assert.equal(iterStyled.status, 200);
+  assert.match(String(used.system), /审查型/, "继续改也要吃风格");
+  // instruction 空白 → 不是继续改，退回单轮（老行为逐字不变）
+  const blankIns = await callWith("POST", JSON.stringify({ text: "hi", previous: "旧版", instruction: "   " }));
+  assert.equal(blankIns.status, 200);
+  assert.equal(used.system, SYSTEM_PROMPT, "instruction 是空白时按单轮改写走");
+  // 只有 instruction、没有 previous → 400，不能拿空原稿去改
+  const noPrev = await callWith("POST", JSON.stringify({ text: "hi", instruction: "更简洁" }));
+  assert.equal(noPrev.status, 400);
+  assert.equal(noPrev.payload.error.code, "empty-previous");
+  // 超长（按码点）：instruction 2001、previous 8001
+  const longIns = await callWith("POST", JSON.stringify({ text: "hi", previous: "旧版", instruction: "改".repeat(2001) }));
+  assert.equal(longIns.status, 413);
+  assert.equal(longIns.payload.error.code, "instruction-too-long");
+  const longPrev = await callWith("POST", JSON.stringify({ text: "hi", previous: "改".repeat(8001), instruction: "更简洁" }));
+  assert.equal(longPrev.status, 413);
+  assert.equal(longPrev.payload.error.code, "previous-too-long");
   // 模型只吐空白 → 502（别把空面板交给用户）
   fakeLlm.stream = () => (async function* () { yield { type: "text-delta", text: "   " }; })();
   const blank = await callWith("POST", JSON.stringify({ text: "hi" }));
